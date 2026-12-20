@@ -16,8 +16,12 @@
 // - Links to other sites (Roblox, roblox:// join links, ...) open in your normal browser / the Roblox app.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
+
+use serde_json::{json, Value};
 
 use tauri::{
     menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
@@ -41,6 +45,10 @@ const START_PATH: &str = "/logs";
 const BROWSER_LOGIN_PATH: &str = "/login?app=1";
 /// Method 3: page inside the app that turns the one-time code into a session cookie.
 const APP_AUTH_PATH: &str = "/auth/app";
+/// The Discord popup closes itself only when it reaches this page (so "not whitelisted" messages stay readable).
+const POPUP_DONE_PATH: &str = "/api/logs";
+/// The local loading screen (Windows address of the bundled src/index.html).
+const LOCAL_START: &str = "http://tauri.localhost/index.html";
 
 /// "owner/repo" for the update button. GitHub Actions fills this in by itself (WHY148_REPO).
 const REPO: &str = match option_env!("WHY148_REPO") {
@@ -57,6 +65,12 @@ static LOGIN_MODE: AtomicU8 = AtomicU8::new(LOGIN_POPUP);
 static BYPASS: AtomicBool = AtomicBool::new(false);
 /// the main window is shown only once
 static SHOWN: AtomicBool = AtomicBool::new(false);
+/// a version check is running
+static UPDATE_BUSY: AtomicBool = AtomicBool::new(false);
+/// last "update available" result (JSON), pushed again into every new page
+static LAST_UPDATE: Mutex<String> = Mutex::new(String::new());
+/// the page was told it is hidden / minimized
+static PAUSED: AtomicBool = AtomicBool::new(false);
 
 const POPUP: &str = "discord";
 
@@ -95,6 +109,136 @@ fn show_main(app: &AppHandle) {
         let _ = w.unminimize();
         let _ = w.set_focus();
     }
+    set_paused(app, false);
+}
+
+/// Newest GitHub release, fetched with curl.exe (ships with Windows 10+). It is done here and not in the page,
+/// because the website's CSP (connect-src 'self') stops the page from calling GitHub.
+fn latest_release() -> Option<Value> {
+    if !REPO.contains('/') {
+        return None;
+    }
+    let url = format!("https://api.github.com/repos/{}/releases/latest", REPO);
+    let mut cmd = Command::new(if cfg!(windows) { "curl.exe" } else { "curl" });
+    cmd.args([
+        "-sSL",
+        "--max-time",
+        "12",
+        "-H",
+        "Accept: application/vnd.github+json",
+        "-H",
+        "User-Agent: Why148-app",
+        url.as_str(),
+    ]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no black console flash
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    serde_json::from_slice(&out.stdout).ok()
+}
+
+fn version_parts(v: &str) -> Vec<u64> {
+    v.trim_start_matches(['v', 'V'])
+        .split('.')
+        .map(|n| n.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap_or(0))
+        .collect()
+}
+
+fn is_newer(a: &str, b: &str) -> bool {
+    let (x, y) = (version_parts(a), version_parts(b));
+    for i in 0..3 {
+        let (p, q) = (x.get(i).copied().unwrap_or(0), y.get(i).copied().unwrap_or(0));
+        if p != q {
+            return p > q;
+        }
+    }
+    false
+}
+
+/// {"state":"available","tag":..,"url":..} | {"state":"ok"} | {"state":"error"}
+fn check_latest() -> Value {
+    let Some(rel) = latest_release() else { return json!({"state":"error"}) };
+    let Some(tag) = rel.get("tag_name").and_then(|t| t.as_str()) else { return json!({"state":"error"}) };
+    if !is_newer(tag, env!("CARGO_PKG_VERSION")) {
+        return json!({"state":"ok"});
+    }
+    let installer = rel.get("assets").and_then(|a| a.as_array()).and_then(|list| {
+        list.iter().find_map(|a| {
+            let name = a.get("name")?.as_str()?.to_lowercase();
+            if name.ends_with("setup.exe") {
+                a.get("browser_download_url")?.as_str()
+            } else {
+                None
+            }
+        })
+    });
+    let url = installer.or_else(|| rel.get("html_url").and_then(|u| u.as_str())).unwrap_or("");
+    if !url.starts_with("https://github.com/") {
+        return json!({"state":"error"});
+    }
+    json!({"state":"available","tag":tag,"url":url})
+}
+
+fn push_update(app: &AppHandle, v: &Value) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.eval(&format!("window.__WHY148_UPD_RESULT&&window.__WHY148_UPD_RESULT({});", v));
+    }
+}
+
+/// every new page of the main window gets the "update available" state again
+fn repush_update(app: &AppHandle) {
+    let saved = LAST_UPDATE.lock().map(|g| g.clone()).unwrap_or_default();
+    if !saved.is_empty() {
+        if let Some(w) = app.get_webview_window("main") {
+            let _ = w.eval(&format!("window.__WHY148_UPD_RESULT&&window.__WHY148_UPD_RESULT({});", saved));
+        }
+    }
+}
+
+fn run_update_check(app: &AppHandle, manual: bool) {
+    if UPDATE_BUSY.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        if manual {
+            push_update(&app, &json!({"state":"checking"}));
+        }
+        let mut res = check_latest();
+        if res["state"] == "available" {
+            if let Ok(mut g) = LAST_UPDATE.lock() {
+                *g = res.to_string();
+            }
+        }
+        res["manual"] = json!(manual);
+        push_update(&app, &res);
+        UPDATE_BUSY.store(false, Ordering::SeqCst);
+    });
+}
+
+/// Tells the page it is hidden / minimized (or back), so it stops its timers and animations.
+fn set_paused(app: &AppHandle, paused: bool) {
+    PAUSED.store(paused, Ordering::SeqCst);
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.eval(&format!("window.__WHY148_PAUSE&&window.__WHY148_PAUSE({});", paused));
+    }
+}
+
+/// Dead-site watchdog: after a website page "finished", check that our script really runs in it.
+/// If not, WebView2 is showing its raw error page, so go back to the local loading screen (offline + retry).
+fn watchdog(app: &AppHandle) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(3000));
+        if let Some(w) = app.get_webview_window("main") {
+            let _ = w.eval(&format!("if(!window.__why148Injected){{location.replace({:?});}}", LOCAL_START));
+        }
+    });
 }
 
 /// First reveal of the main window (after the first page finished loading).
@@ -158,6 +302,7 @@ fn open_login_popup(app: &AppHandle, url: Url) {
             // back on the website = the login finished: close the popup, refresh the main window
             if matches!(payload.event(), PageLoadEvent::Finished)
                 && payload.url().host_str() == Some(SITE_HOST)
+                && payload.url().path().starts_with(POPUP_DONE_PATH)
             {
                 let h = win.app_handle().clone();
                 std::thread::spawn(move || {
@@ -230,11 +375,12 @@ fn main() {
             // ---- what the page gets: site address, version, repo (for the update button)
             let init = format!(
                 "window.__WHY148_SITE = {site:?};\
-                 window.__WHY148 = {{ site: {site:?}, host: {host:?}, version: {ver:?}, repo: {repo:?} }};\n{js}",
+                 window.__WHY148 = {{ site: {site:?}, host: {host:?}, version: {ver:?}, repo: {repo:?}, debug: {dbg:?} }};\n{js}",
                 site = SITE,
                 host = SITE_HOST,
                 ver = env!("CARGO_PKG_VERSION"),
                 repo = REPO,
+                dbg = cfg!(debug_assertions),
                 js = include_str!("inject.js"),
             );
 
@@ -258,9 +404,29 @@ fn main() {
                 .on_page_load(move |_win, payload| {
                     if matches!(payload.event(), PageLoadEvent::Finished) {
                         reveal(&load_handle);
+                        // started hidden in the tray (--hidden): keep the page asleep
+                        let visible = load_handle
+                            .get_webview_window("main")
+                            .and_then(|w| w.is_visible().ok())
+                            .unwrap_or(true);
+                        if !visible {
+                            set_paused(&load_handle, true);
+                        }
+                        repush_update(&load_handle);
+                        if payload.url().host_str() == Some(SITE_HOST) {
+                            watchdog(&load_handle);
+                        }
                     }
                 })
                 .on_navigation(move |url| {
+                    // ---- why148://app/update-check: the Update button asks for a new version check.
+                    // No IPC needed, so the website gets no extra power. The navigation itself is cancelled.
+                    if url.scheme() == "why148" {
+                        if url.host_str() == Some("app") && url.path() == "/update-check" {
+                            run_update_check(&nav_handle, true);
+                        }
+                        return false;
+                    }
                     // ---- one Discord flow, three methods
                     if is_discord_auth(url) {
                         if BYPASS.swap(false, Ordering::SeqCst) {
@@ -296,6 +462,13 @@ fn main() {
                 reveal(&safety);
             });
 
+            // ---- look for a new app version once per launch, a few seconds after start
+            let upd_handle = app.handle().clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(5000));
+                run_update_check(&upd_handle, false);
+            });
+
             // ---- tray icon
             let open = MenuItem::with_id(app, "open", "Open Why148", true, None::<&str>)?;
             let reload = MenuItem::with_id(app, "reload", "Reload", true, None::<&str>)?;
@@ -329,9 +502,7 @@ fn main() {
                             show_main(app);
                         }
                         "update" => {
-                            if let Some(w) = app.get_webview_window("main") {
-                                let _ = w.eval("window.__WHY148_UPDATE && window.__WHY148_UPDATE();");
-                            }
+                            run_update_check(app, true);
                             show_main(app);
                         }
                         "login_popup" => pick(LOGIN_POPUP),
@@ -368,9 +539,20 @@ fn main() {
         // the X button hides the main window to the tray instead of quitting (the sign-in popup closes normally)
         .on_window_event(|window, event| {
             if window.label() == "main" {
-                if let WindowEvent::CloseRequested { api, .. } = event {
-                    api.prevent_close();
-                    let _ = window.hide();
+                match event {
+                    WindowEvent::CloseRequested { api, .. } => {
+                        api.prevent_close();
+                        let _ = window.hide();
+                        set_paused(window.app_handle(), true);
+                    }
+                    // minimized -> the page sleeps; restored -> it wakes up
+                    WindowEvent::Resized(_) => {
+                        let min = window.is_minimized().unwrap_or(false);
+                        if min != PAUSED.load(Ordering::SeqCst) && (min || window.is_visible().unwrap_or(true)) {
+                            set_paused(window.app_handle(), min);
+                        }
+                    }
+                    _ => {}
                 }
             }
         })
