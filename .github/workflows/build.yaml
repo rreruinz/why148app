@@ -2,6 +2,8 @@ name: Build Why148
 
 # Every time you upload / commit something to the main branch, GitHub builds the exe and puts it on the
 # Releases page by itself (version numbers go up automatically: v1.0.1, v1.0.2, ...).
+# The version is also written INTO the app, so the "Update" button in the top bar can tell
+# when a newer release exists.
 # You can also run it by hand (Actions tab -> Build Why148 -> Run workflow): the exe is then
 # attached to that run as a download and no release is made.
 on:
@@ -16,6 +18,8 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
+    env:
+      WHY148_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@v4
 
@@ -28,6 +32,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
+
+      - name: Stamp version
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then V="${GITHUB_REF_NAME#v}"; else V="1.0.${{ github.run_number }}"; fi
+          echo "Version $V"
+          sed -i "0,/^version = \"[^\"]*\"/s//version = \"$V\"/" src-tauri/Cargo.toml
+          sed -i "s/\"version\": \"[^\"]*\"/\"version\": \"$V\"/" src-tauri/tauri.conf.json
 
       - name: Install tools
         run: npm install
