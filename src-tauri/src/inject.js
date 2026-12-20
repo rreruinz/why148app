@@ -8,6 +8,33 @@
   if (window.__why148Injected) return;
   window.__why148Injected = true;
 
+  // ---------- sleep mode (window hidden to tray / minimized) ----------
+  // main.rs calls window.__WHY148_PAUSE(true|false). While asleep: the site's long timers do not run
+  // (setInterval ticks are skipped, setTimeout >= 1s is held until wake-up), animations and blurs stop,
+  // and document.hidden / visibilityState report "hidden" so the site's own guards work too.
+  var paused = false, deferred = [], skipUntil = 0;
+  var _st = window.setTimeout, _si = window.setInterval;
+  window.setInterval = function (fn, ms) {
+    if (typeof fn !== "function") return _si.apply(window, arguments);
+    var args = Array.prototype.slice.call(arguments, 2);
+    return _si.call(window, function () { if (!paused) fn.apply(window, args); }, ms);
+  };
+  window.setTimeout = function (fn, ms) {
+    if (typeof fn !== "function" || !(Number(ms) >= 1000)) return _st.apply(window, arguments);
+    var args = Array.prototype.slice.call(arguments, 2);
+    return _st.call(window, function () {
+      if (paused) { deferred.push([fn, args]); return; }
+      fn.apply(window, args);
+    }, ms);
+  };
+  var hiddenGet = null, visGet = null;
+  try {
+    hiddenGet = Object.getOwnPropertyDescriptor(Document.prototype, "hidden").get;
+    visGet = Object.getOwnPropertyDescriptor(Document.prototype, "visibilityState").get;
+    Object.defineProperty(document, "hidden", { configurable: true, get: function () { return paused || hiddenGet.call(document); } });
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: function () { return paused ? "hidden" : visGet.call(document); } });
+  } catch (e) {}
+
   var C = window.__WHY148 || {};
   var SITE = String(C.site || "").replace(/\/+$/, "");
   var BAR = 38; // px, height of the top bar
@@ -33,18 +60,38 @@
   function sstore(k, v) { try { if (v === undefined) return sessionStorage.getItem(k); sessionStorage.setItem(k, v); } catch (e) {} return null; }
 
   // ---------- "open in new tab" links stay in this window ----------
-  window.open = function (u) { if (u) { location.href = u; } return null; };
-  document.addEventListener("click", function (e) {
+  function isInside(href) {
+    try {
+      var u = new URL(href, location.href);
+      return (u.protocol === "http:" || u.protocol === "https:") &&
+        (u.hostname === C.host || u.hostname === h || /(^|\.)discord\.com$/.test(u.hostname));
+    } catch (e) { return false; }
+  }
+  window.open = function (u) {
+    if (u) { u = String(u); if (!isInside(u)) skipUntil = Date.now() + 900; location.href = u; }
+    return null;
+  };
+  // Bubble phase on window = LAST in line. If the site's own handler already took the click
+  // (e.g. the "redirecting you to Roblox" popup calls preventDefault), we leave it alone.
+  window.addEventListener("click", function (e) {
+    if (e.defaultPrevented) return;
     var a = e.target && e.target.closest ? e.target.closest("a[target=_blank]") : null;
-    if (a && a.href) { e.preventDefault(); location.href = a.href; }
-  }, true);
+    if (a && a.href) {
+      e.preventDefault();
+      if (!isInside(a.href)) skipUntil = Date.now() + 900;
+      location.href = a.href;
+    }
+  }, false);
 
   // ---------- page CSS (push the page below the bar) ----------
   var pageCss = document.createElement("style");
   pageCss.textContent =
     "html.why148-app{padding-top:" + BAR + "px!important;--app-top:" + BAR + "px;background:#131315}" +
     "html.why148-app body{min-height:calc(100vh - " + BAR + "px)}" +
-    "html.why148-app.why148-fs{padding-top:0!important}" +
+    "html.why148-app.why148-fs{padding-top:0!important;--app-top:0px}" +
+    "html.why148-app .drawer{top:var(--app-top,38px)!important;bottom:0!important;height:auto!important;max-height:none!important}" +
+    "html.why148-paused *,html.why148-paused *::before,html.why148-paused *::after{animation-play-state:paused!important;" +
+    "  -webkit-backdrop-filter:none!important;backdrop-filter:none!important}" +
     "html.why148-app{scrollbar-color:#3a3a42 #131315;scrollbar-width:thin}";
 
   // ---------- UI (shadow DOM) ----------
@@ -93,6 +140,8 @@
     "  background:rgba(35,35,40,.95);color:#fff;font:600 13px system-ui,'Segoe UI',sans-serif;opacity:0;z-index:5;" +
     "  pointer-events:none;transition:opacity .2s,transform .25s cubic-bezier(.2,.7,.2,1)}" +
     ".toast.on{opacity:1;transform:translate(-50%,0)}" +
+    ":host(.paused) *{animation-play-state:paused!important}" +
+    ":host(.paused) .bar{-webkit-backdrop-filter:none;backdrop-filter:none}" +
     "@keyframes drop{to{transform:none}}" +
     "@keyframes rot{to{transform:rotate(360deg)}}" +
     "@keyframes shine{to{background-position:-200% 0}}" +
@@ -137,6 +186,7 @@
     ["fade", "spin", "prog", "bar", "drag", "min", "max", "close", "back", "reload", "upd", "updl", "home", "toast"].forEach(function (id) {
       ui[id] = s.getElementById(id);
     });
+    ui.host = host;
     document.documentElement.appendChild(host);
     return host;
   }
@@ -178,19 +228,16 @@
     });
     ui.min.addEventListener("click", function () { inv("plugin:window|minimize").catch(function () {}); });
     ui.max.addEventListener("click", toggleMax);
-    ui.close.addEventListener("click", function () { inv("plugin:window|hide").catch(function () {}); });
+    ui.close.addEventListener("click", function () { setPaused(true); inv("plugin:window|hide").catch(function () { setPaused(false); }); });
     window.addEventListener("resize", function () { clearTimeout(wireWindow.t); wireWindow.t = setTimeout(syncMax, 120); });
     syncMax();
   }
 
   // ---------- update button ----------
-  var upd = { state: "idle", url: null, tag: null };
-  function parseV(v) { return String(v || "").replace(/^v/i, "").split(".").map(function (n) { return parseInt(n, 10) || 0; }); }
-  function newer(a, b) {
-    var x = parseV(a), y = parseV(b);
-    for (var i = 0; i < 3; i++) { if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); }
-    return false;
-  }
+  // The version check runs in Rust (main.rs, curl.exe -> GitHub), because the site's CSP blocks calls to GitHub.
+  // Rust pushes the result into window.__WHY148_UPD_RESULT. A click asks Rust to check again by navigating to
+  // why148://app/update-check (main.rs cancels that navigation and starts the check; no IPC needed).
+  var upd = { state: "idle", url: null, tag: null, t: null };
   function setUpd(state, label) {
     upd.state = state;
     if (!ui.upd) return;
@@ -204,31 +251,73 @@
       p.then(go, go);
     } catch (e) { go(); }
   }
-  function checkUpdate(manual) {
+  window.__WHY148_UPD_RESULT = function (r) {
+    if (!r) return;
+    clearTimeout(upd.t);
+    if (r.state === "checking") { setUpd("checking"); return; }
+    if (r.state === "available" && r.url) {
+      upd.tag = r.tag; upd.url = r.url;
+      setUpd("available");
+      if (r.manual || sstore("why148_upd_toast") !== r.tag) { sstore("why148_upd_toast", r.tag); toast("New version " + r.tag + " is ready"); }
+    } else if (r.state === "ok") {
+      setUpd("ok");
+      setTimeout(function () { if (upd.state === "ok") setUpd("idle"); }, 2600);
+      if (r.manual) hardReload(); // up to date: the website part is refreshed instead
+    } else {
+      setUpd("idle");
+      if (r.manual) hardReload();
+    }
+  };
+  window.__WHY148_UPDATE = function () {
+    if (upd.state === "available" && upd.url) { skipUntil = Date.now() + 900; location.href = upd.url; return; }
     if (upd.state === "checking") return;
     setUpd("checking");
-    var req = C.repo && C.repo.indexOf("/") > 0
-      ? fetch("https://api.github.com/repos/" + C.repo + "/releases/latest", { cache: "no-store" })
-          .then(function (r) { if (!r.ok) throw new Error("http " + r.status); return r.json(); })
-      : Promise.reject(new Error("no repo"));
-    req.then(function (rel) {
-      if (newer(rel.tag_name, C.version)) {
-        var asset = (rel.assets || []).filter(function (a) { return /setup\.exe$/i.test(a.name); })[0];
-        upd.tag = rel.tag_name;
-        upd.url = asset ? asset.browser_download_url : rel.html_url;
-        setUpd("available");
-        toast("New version " + rel.tag_name + " is ready");
-      } else {
-        setUpd("ok");
-        setTimeout(function () { if (upd.state === "ok") setUpd("idle"); }, 2600);
-        if (manual) hardReload(); // the website part is refreshed too
+    skipUntil = Date.now() + 900;
+    location.href = "why148://app/update-check";
+    upd.t = _st.call(window, function () { if (upd.state === "checking") { setUpd("idle"); hardReload(); } }, 15000);
+  };
+
+  // ---------- wake / sleep ----------
+  function setPaused(p) {
+    p = !!p;
+    if (p === paused) return;
+    paused = p;
+    var root = document.documentElement;
+    if (root) root.classList.toggle("why148-paused", p);
+    if (ui.host) ui.host.classList.toggle("paused", p);
+    if (!p) {
+      var d = deferred; deferred = [];
+      d.forEach(function (x) { try { x[0].apply(window, x[1]); } catch (e) {} });
+      nudgeAll();
+    }
+    try { document.dispatchEvent(new Event("visibilitychange")); } catch (e) {}
+    if (!p) { try { window.dispatchEvent(new Event("focus")); } catch (e) {} }
+  }
+  window.__WHY148_PAUSE = setPaused;
+  // if WebView2 reports hidden by itself, follow it (our own synthetic events are not trusted, so they are ignored)
+  document.addEventListener("visibilitychange", function (e) {
+    if (e.isTrusted && hiddenGet) setPaused(hiddenGet.call(document));
+  });
+
+  // ---------- release build: no browser leftovers ----------
+  function lockDown() {
+    document.addEventListener("contextmenu", function (e) {
+      if (!(e.target && e.target.closest && e.target.closest("input,textarea,[contenteditable='true']"))) e.preventDefault();
+    }, true);
+    window.addEventListener("keydown", function (e) {
+      var k = String(e.key || "").toLowerCase(), c = e.ctrlKey || e.metaKey;
+      if (k === "f12" || (c && e.shiftKey && (k === "i" || k === "j" || k === "c")) || (c && (k === "u" || k === "p" || k === "s"))) {
+        e.preventDefault(); e.stopPropagation();
       }
-    }).catch(function () {
-      setUpd("idle");
-      if (manual) hardReload();
+    }, true);
+    // a file dropped on the window must not navigate away
+    ["dragover", "drop"].forEach(function (t) {
+      window.addEventListener(t, function (e) {
+        var types = e.dataTransfer && e.dataTransfer.types;
+        if (types && Array.prototype.indexOf.call(types, "Files") >= 0) e.preventDefault();
+      }, true);
     });
   }
-  window.__WHY148_UPDATE = function () { if (upd.state === "available") { location.href = upd.url; } else { checkUpdate(true); } };
 
   // ---------- zoom (fits any screen): Ctrl +, Ctrl -, Ctrl 0, Ctrl + wheel ----------
   var zoom = parseFloat(store("why148_zoom")) || 1;
@@ -258,24 +347,44 @@
   }
 
   // ---------- keep fixed / sticky top headers of the site below the bar ----------
-  function nudge() {
-    if (!document.body) return;
-    var list = document.body.querySelectorAll(":scope > *, :scope > * > *, :scope > * > * > *");
-    for (var i = 0; i < list.length && i < 400; i++) {
-      var el = list[i];
-      if (el.__w148) continue;
-      var cs = getComputedStyle(el);
-      if ((cs.position === "fixed" || cs.position === "sticky") && cs.top === "0px" && el.offsetHeight < 220) {
-        el.__w148 = 1;
-        el.style.setProperty("top", BAR + "px", "important");
-      }
+  // Only NEW nodes are looked at (depth 1-3 under <body>), so the site's 1-second re-render costs almost nothing.
+  function bodyDepth(el) {
+    var d = 0;
+    while (el && el !== document.body) { el = el.parentNode; if (++d > 3) return 99; }
+    return el ? d : 99;
+  }
+  function nudgeOne(el) {
+    if (el.__w148) return;
+    var cs = getComputedStyle(el);
+    if ((cs.position === "fixed" || cs.position === "sticky") && cs.top === "0px" && el.offsetHeight < 220) {
+      el.__w148 = 1;
+      el.style.setProperty("top", "var(--app-top," + BAR + "px)", "important");
     }
   }
+  function scan(el, d) {
+    if (!el || el.nodeType !== 1 || d > 3) return;
+    nudgeOne(el);
+    var c = el.children;
+    for (var i = 0; i < c.length && i < 60 && d < 3; i++) scan(c[i], d + 1);
+  }
+  function nudgeAll() {
+    if (!document.body) return;
+    var c = document.body.children;
+    for (var i = 0; i < c.length && i < 120; i++) scan(c[i], 1);
+  }
   function watchLayout() {
-    var t = null;
-    function later() { clearTimeout(t); t = setTimeout(nudge, 250); }
-    new MutationObserver(later).observe(document.body, { childList: true, subtree: true });
-    nudge();
+    new MutationObserver(function (recs) {
+      if (paused) return;
+      for (var i = 0; i < recs.length; i++) {
+        var add = recs[i].addedNodes;
+        for (var j = 0; j < add.length; j++) {
+          var d = add[j].nodeType === 1 ? bodyDepth(add[j]) : 99;
+          if (d <= 3) scan(add[j], d);
+        }
+      }
+    }).observe(document.body, { childList: true, subtree: true });
+    nudgeAll();
+    window.addEventListener("load", nudgeAll);
   }
 
   // ---------- fade in / leave ----------
@@ -284,7 +393,7 @@
     requestAnimationFrame(function () { requestAnimationFrame(function () { ui.fade.classList.add("out"); }); });
     setTimeout(function () { ui.fade.style.display = "none"; }, 1200);
   }
-  var skipUntil = 0, leaveTimer = null;
+  var leaveTimer = null;
   function unleave() {
     // the navigation was cancelled (link opened outside the app, Discord popup): show the page again
     if (!ui.fade) return;
@@ -309,11 +418,7 @@
     document.addEventListener("click", function (e) {
       var a = e.target && e.target.closest ? e.target.closest("a[href]") : null;
       if (!a) return;
-      try {
-        var u = new URL(a.href, location.href);
-        var inside = (u.protocol === "http:" || u.protocol === "https:") && (u.hostname === C.host || u.hostname === h || /(^|\.)discord\.com$/.test(u.hostname));
-        if (!inside || a.hasAttribute("download")) skipUntil = Date.now() + 900;
-      } catch (err) {}
+      if (!isInside(a.href) || a.hasAttribute("download")) skipUntil = Date.now() + 900;
     }, true);
     window.addEventListener("pageshow", function (e) {
       if (e.persisted && ui.fade) { ui.fade.classList.remove("leave"); ui.spin.classList.remove("on"); ui.fade.classList.add("out"); }
@@ -345,15 +450,11 @@
       ui.home.addEventListener("click", function () { location.href = SITE + "/logs"; });
     }
     wireLeave();
+    if (!C.debug) lockDown();
     fadeIn();
     document.addEventListener("DOMContentLoaded", function () {
       ready();
       watchLayout();
-      // look for a new app version once per launch, a few seconds after the website is up
-      if (onSite && !sstore("why148_upd_checked")) {
-        sstore("why148_upd_checked", "1");
-        setTimeout(function () { checkUpdate(false); }, 4000);
-      }
     });
   });
 })();
