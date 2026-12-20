@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Why148</title>
+<style>
+  :root{color-scheme:dark}
+  *{box-sizing:border-box}
+  html,body{height:100%;margin:0}
+  body{display:grid;place-items:center;background:radial-gradient(900px 500px at 70% -10%,#2a2a30,transparent 60%),#131315;color:#f4f4f6;
+    font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;-webkit-font-smoothing:antialiased}
+  .box{text-align:center;padding:24px;animation:in .6s cubic-bezier(.2,.7,.2,1) backwards}
+  .logo{display:block;width:min(320px,80vw);height:auto;margin:0 auto 26px;animation:float 4s ease-in-out infinite}
+  p{margin:0;color:#a9a9b2}
+  .bar{width:180px;height:4px;margin:22px auto 0;border-radius:99px;background:rgba(255,255,255,.1);overflow:hidden}
+  .bar i{display:block;width:40%;height:100%;border-radius:99px;background:linear-gradient(90deg,transparent,#fff,transparent);animation:slide 1.5s ease-in-out infinite}
+  button{margin-top:20px;height:44px;padding:0 26px;border:0;border-radius:999px;background:#fff;color:#0f0f11;font:inherit;font-weight:650;cursor:pointer}
+  button:active{transform:scale(.97)}
+  .hidden{display:none}
+  @keyframes in{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}}
+  @keyframes float{50%{transform:translateY(-6px)}}
+  @keyframes slide{from{transform:translateX(-120%)}to{transform:translateX(280%)}}
+  @media (prefers-reduced-motion:reduce){*{animation:none!important}}
+</style>
+</head>
+<body>
+<div class="box">
+  <img class="logo" src="logo.png" alt="Why148">
+  <p id="msg">Connecting...</p>
+  <div class="bar" id="bar"><i></i></div>
+  <button id="retry" class="hidden" type="button">Try again</button>
+</div>
+<script>
+  // The address comes from the app itself (src-tauri/src/main.rs, const SITE).
+  var SITE = String(window.__WHY148_SITE || "").replace(/\/+$/, "");
+  var msg = document.getElementById("msg");
+  var bar = document.getElementById("bar");
+  var retry = document.getElementById("retry");
+
+  function go() {
+    retry.classList.add("hidden");
+    bar.classList.remove("hidden");
+    msg.textContent = "Connecting...";
+    if (!SITE) { msg.textContent = "App is not configured."; bar.classList.add("hidden"); return; }
+    var ctl = new AbortController();
+    var t = setTimeout(function () { ctl.abort(); }, 9000);
+    // no-cors: we only need to know whether the site answers at all
+    fetch(SITE + "/", { mode: "no-cors", cache: "no-store", signal: ctl.signal })
+      .then(function () { clearTimeout(t); location.replace(SITE + "/logs"); })
+      .catch(function () {
+        clearTimeout(t);
+        msg.textContent = "Can't reach Why148. Check your internet connection.";
+        bar.classList.add("hidden");
+        retry.classList.remove("hidden");
+      });
+  }
+  retry.addEventListener("click", go);
+  go();
+</script>
+</body>
+</html>
