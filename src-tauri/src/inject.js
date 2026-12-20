@@ -109,10 +109,9 @@
     "  opacity:0;pointer-events:none}" +
     ".prog.on{opacity:1;animation:prog 2.2s cubic-bezier(.1,.7,.2,1) forwards}" +
     ".bar{position:fixed;top:0;left:0;right:0;height:" + BAR + "px;display:flex;align-items:stretch;z-index:3;" +
-    "  background:rgba(19,19,21,.9);-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);" +
+    "  background:#131315;" +
     "  border-bottom:1px solid rgba(255,255,255,.07);color:#f4f4f6;pointer-events:auto;user-select:none;-webkit-user-select:none;" +
-    "  font:13px/1 system-ui,'Segoe UI',Roboto,Arial,sans-serif;transform:translateY(-100%);" +
-    "  animation:drop .55s .12s cubic-bezier(.2,.7,.2,1) forwards}" +
+    "  font:13px/1 system-ui,'Segoe UI',Roboto,Arial,sans-serif}" +
     ".bar.hide{display:none}" +
     ".drag{flex:1;min-width:40px;display:flex;align-items:center;gap:6px;padding-left:12px;cursor:default}" +
     ".brand{font-weight:800;letter-spacing:.14em;text-transform:uppercase;font-size:12px;margin-right:8px;" +
