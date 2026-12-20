@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en" style="background:#131315">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Why148</title>
+<style>
+  :root{color-scheme:dark}
+  *{box-sizing:border-box}
+  html,body{height:100%;margin:0}
+  body{display:grid;place-items:center;overflow:hidden;color:#f4f4f6;
+    background:radial-gradient(900px 520px at 70% -10%,#2a2a30,transparent 60%),radial-gradient(700px 420px at 0% 110%,#1d1d22,transparent 60%),#131315;
+    font:clamp(14px,1.1vw + 10px,17px)/1.5 system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;-webkit-font-smoothing:antialiased}
+  .box{text-align:center;padding:24px;width:min(560px,100%);animation:in .7s cubic-bezier(.2,.7,.2,1) backwards}
+  .logo{display:block;width:min(340px,78vw,60vh);height:auto;margin:0 auto clamp(14px,4vh,28px);
+    animation:float 4s ease-in-out infinite,glow 4s ease-in-out infinite}
+  p{margin:0;color:#a9a9b2;min-height:1.5em;transition:opacity .25s}
+  p.swap{opacity:0}
+  .bar{width:min(200px,60vw);height:4px;margin:clamp(14px,3vh,24px) auto 0;border-radius:99px;background:rgba(255,255,255,.1);overflow:hidden;transition:opacity .3s}
+  .bar i{display:block;width:40%;height:100%;border-radius:99px;background:linear-gradient(90deg,transparent,#fff,transparent);animation:slide 1.4s ease-in-out infinite}
+  .dots{display:inline-block;width:1.2em;text-align:left}
+  .dots::after{content:"";animation:dots 1.4s steps(4,end) infinite}
+  button{margin-top:22px;height:44px;padding:0 28px;border:0;border-radius:999px;background:#fff;color:#0f0f11;font:inherit;font-weight:650;cursor:pointer;
+    transition:transform .12s,box-shadow .2s;animation:in .4s cubic-bezier(.2,.7,.2,1) backwards}
+  button:hover{box-shadow:0 0 0 6px rgba(255,255,255,.12)}
+  button:active{transform:scale(.96)}
+  .hidden{display:none}
+  .err{color:#ff9aa5}
+  .hint{margin-top:10px;font-size:.82em;color:#6f6f78}
+  @keyframes in{from{opacity:0;transform:translateY(16px)}to{opacity:1;transform:none}}
+  @keyframes float{50%{transform:translateY(-7px)}}
+  @keyframes glow{50%{filter:drop-shadow(0 0 22px rgba(255,255,255,.14))}}
+  @keyframes slide{from{transform:translateX(-120%)}to{transform:translateX(280%)}}
+  @keyframes dots{0%{content:""}25%{content:"."}50%{content:".."}75%,100%{content:"..."}}
+  @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<div class="box">
+  <img class="logo" src="logo.png" alt="Why148">
+  <p id="msg">Connecting<span class="dots"></span></p>
+  <div class="bar" id="bar"><i></i></div>
+  <button id="retry" class="hidden" type="button">Try again</button>
+  <div class="hint hidden" id="hint">It retries by itself when the connection is back.</div>
+</div>
+<script>
+  // The address comes from the app itself (src-tauri/src/main.rs, const SITE).
+  var SITE = String(window.__WHY148_SITE || "").replace(/\/+$/, "");
+  var START = SITE + "/logs";
+  var msg = document.getElementById("msg");
+  var bar = document.getElementById("bar");
+  var retry = document.getElementById("retry");
+  var hint = document.getElementById("hint");
+  var busy = false, timer = null, attempts = 0;
+
+  function say(html, cls) {
+    msg.classList.add("swap");
+    setTimeout(function () { msg.innerHTML = html; msg.className = cls || ""; }, 160);
+  }
+  function fail(text) {
+    busy = false;
+    say(text, "err");
+    bar.style.opacity = "0";
+    retry.classList.remove("hidden");
+    hint.classList.remove("hidden");
+    clearTimeout(timer);
+    timer = setTimeout(go, Math.min(30000, 5000 + attempts * 3000)); // gentle auto retry
+  }
+
+  function go() {
+    if (busy) return;
+    busy = true; attempts++;
+    clearTimeout(timer);
+    retry.classList.add("hidden");
+    hint.classList.add("hidden");
+    bar.style.opacity = "1";
+    say('Connecting<span class="dots"></span>');
+    if (!SITE) { busy = false; say("App is not configured.", "err"); bar.style.opacity = "0"; return; }
+    if (navigator.onLine === false) { fail("You are offline."); return; }
+
+    var ctl = new AbortController();
+    var t = setTimeout(function () { ctl.abort(); }, 6000);
+    // no-cors: we only need to know whether the site answers at all (small file = fast)
+    fetch(SITE + "/favicon.ico", { mode: "no-cors", cache: "no-store", signal: ctl.signal })
+      .then(function () {
+        clearTimeout(t);
+        say('Opening Why148<span class="dots"></span>');
+        location.replace(START);
+      })
+      .catch(function () {
+        clearTimeout(t);
+        fail("Can't reach Why148. Check your internet connection.");
+      });
+  }
+
+  // start the TLS handshake early
+  if (SITE) { var l = document.createElement("link"); l.rel = "preconnect"; l.href = SITE; document.head.appendChild(l); }
+  retry.addEventListener("click", function () { attempts = 0; go(); });
+  window.addEventListener("online", function () { busy = false; go(); });
+  go();
+</script>
+</body>
+</html>
